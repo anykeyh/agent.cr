@@ -158,6 +158,8 @@ class Agent
           finish_reason = nil
           done = false
           read_count = 0
+          before_events = String::Builder.new
+          events = false
 
           # Apply per-read timeouts to the IO when it supports them. Real
           # HTTP::Client body_io (HTTP::ChunkedContent / SSL sockets) honours
@@ -191,6 +193,7 @@ class Agent
             break if line.nil? # EOF
             read_count += 1
             done ||= done_line?(line)
+            events = note_line(line, events, before_events)
 
             # Switch to the idle (inter-byte) budget for subsequent reads.
             # Any byte arrival — including comment lines like
@@ -211,7 +214,7 @@ class Agent
             )
           end
 
-          check_finished(finish_reason, done, cancel)
+          check_finished(finish_reason, done, cancel, events ? "" : before_events.to_s)
           final_message = build_final_message(content_buffer, reasoning_buffer, tool_calls.deltas)
           {final_message, usage, finish_reason}
         end
@@ -253,11 +256,31 @@ class Agent
           {new_usage, new_finish}
         end
 
-        # A stream that just stops, with neither a finish reason nor [DONE],
-        # was cut off (dropped connection, crashed upstream): the reply is
-        # incomplete and must not pass for a finished one.
-        private def check_finished(finish_reason : String?, done : Bool, cancel : -> Bool) : Nil
+        private def json_object?(text : String) : Bool
+          !JSON.parse(text).as_h?.nil?
+        rescue JSON::ParseException
+          false
+        end
+
+        # Lines before the first event, in case the body is JSON, not a stream.
+        private def note_line(line : String, events : Bool, before_events : String::Builder) : Bool
+          return true if events || line.starts_with?("data:")
+          unless line.starts_with?(':') || before_events.bytesize >= ApiError::BODY_LIMIT
+            before_events << line << '\n'
+          end
+          false
+        end
+
+        # No finish reason and no [DONE]: cut off, and must not pass for a reply.
+        private def check_finished(finish_reason : String?, done : Bool, cancel : -> Bool, before_events : String) : Nil
           return if finish_reason || done || cancel.call
+          if error = Base.json_error(before_events)
+            raise error_event(error)
+          end
+          if json_object?(before_events)
+            # A gateway that ignored `stream: true`: asking again gets the same.
+            raise StreamError.new("provider replied with JSON instead of a stream", retryable: false)
+          end
           raise StreamError.new("stream ended before the model finished", retryable: true)
         end
 
@@ -266,9 +289,7 @@ class Agent
           line.starts_with?("data:") && line[5..].lstrip(' ').starts_with?("[DONE]")
         end
 
-        # Providers report a failure that happens after the stream started
-        # (OpenRouter: upstream error, moderation) as an event carrying an
-        # `error` object, and a finish_reason of "error".
+        # OpenRouter reports upstream errors mid-stream this way.
         private def raise_stream_error(parsed : Hash(String, JSON::Any)) : Nil
           if (error = parsed["error"]?) && !error.raw.nil?
             raise error_event(error)
@@ -280,8 +301,6 @@ class Agent
           end
         end
 
-        # A StreamError for a provider `error` value: a string, or an object
-        # with `message` and a numeric or string `code` (or `type`).
         def error_event(error : JSON::Any) : StreamError
           h = error.as_h?
           message = error.as_s? || h.try(&.["message"]?).try(&.as_s?) || "unknown error"
@@ -339,11 +358,12 @@ class Agent
 
           choices = parsed["choices"]?.try(&.as_a?) || [] of JSON::Any
           choices.each do |choice|
-            delta = choice["delta"]?.try(&.as_h?) || next
-
+            # A last chunk may carry only the finish reason.
             if reason = choice["finish_reason"]?.try(&.as_s?)
               finish_reason = reason
             end
+
+            delta = choice["delta"]?.try(&.as_h?) || next
 
             if c = delta["content"]?.try(&.as_s?)
               content_buffer << c

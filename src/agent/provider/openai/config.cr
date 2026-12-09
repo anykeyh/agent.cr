@@ -20,11 +20,7 @@ class Agent
         getter connect_timeout : Time::Span?
         getter extra_headers : Hash(String, String)?
         getter prompt_cache_key : String?
-        # Ask for a `usage` object on the stream's last chunk
-        # (`stream_options: {include_usage: true}`). Without it OpenAI,
-        # Ollama, vLLM and others report no token counts on streamed
-        # completions. On by default; turn it off for a server that rejects
-        # the field.
+        # Without it OpenAI, Ollama, vLLM and others report no usage on streams.
         getter? include_usage : Bool
 
         # Cached parsed URI — computed once at construction.

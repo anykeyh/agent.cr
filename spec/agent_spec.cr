@@ -4,13 +4,6 @@ require "./spec_helper"
 # This avoids external HTTP calls and makes tests deterministic.
 
 # A minimal mock server that speaks the OpenAI streaming format.
-# the loop's tool execution is private; the spec reaches it through this seam
-class Agent
-  def execute_registered_tools_for_spec(calls, response)
-    execute_registered_tools(calls, response)
-  end
-end
-
 def with_mock_server(&)
   server = HTTP::Server.new do |ctx|
     if ctx.request.method == "POST" && ctx.request.path.includes?("/chat/completions")
@@ -1196,24 +1189,6 @@ describe Agent do
     ensure
       server.close
     end
-  end
-
-  it "marks the tool results it builds for failed calls as errors" do
-    agent = Agent.new(Agent::Config.new(api_key: "k"))
-    agent.register_tool("boom", "fails", parameters: Agent::JSONConverter.from({type: "object", properties: {n: {type: "integer"}}, required: ["n"]})) do |_args|
-      raise "no"
-    end
-    response = Agent::Response.new
-    calls = [
-      Agent::ToolCall.new("c1", "boom", %({"n":1})),
-      Agent::ToolCall.new("c2", "boom", %({"n":"x"})),
-      Agent::ToolCall.new("c3", "boom", "{not json"),
-    ]
-    results = agent.execute_registered_tools_for_spec(calls, response)
-    results.map(&.error?).should eq([true, true, true])
-    results[0].content.to_s.should contain("Error executing tool")
-    results[1].content.to_s.should contain("Error validating arguments")
-    results[2].content.to_s.should contain("invalid JSON")
   end
 
   describe "#trim_history!" do

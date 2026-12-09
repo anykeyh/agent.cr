@@ -316,12 +316,8 @@ class Agent
     getter prompt_tokens : Int32?
     getter completion_tokens : Int32?
     getter total_tokens : Int32?
-    # Prompt tokens served from the provider's prompt cache (OpenAI
-    # `prompt_tokens_details.cached_tokens`, Anthropic `cache_read_input_tokens`).
     # Part of `prompt_tokens`, not in addition to it.
     getter cached_tokens : Int32?
-    # Prompt tokens written to the cache on this request (Anthropic
-    # `cache_creation_input_tokens`); nil for providers that don't report it.
     getter cache_creation_tokens : Int32?
 
     def initialize(
@@ -369,16 +365,11 @@ class Agent
     getter tool_call_id : String?
     getter name : String?
     getter reasoning : String?
-    # For tool-result messages: whether the result is an error (the tool
-    # raised, or its arguments were rejected). The OpenAI wire format has no
-    # such flag, so the OpenAI provider ignores it; providers whose format
-    # has one (e.g. `is_error` on an Anthropic `tool_result` block) send it.
+    # The OpenAI wire format has no such flag; providers with one send it.
     @[JSON::Field(key: "is_error")]
     getter is_error : Bool?
-    # Provider-specific data a custom provider needs to replay the message
-    # exactly as it came (signed reasoning blocks, citations, ...). Opaque to
-    # the agent loop: kept through `dump`/`load` and `history`, never sent by
-    # the OpenAI provider.
+    # What a provider needs to replay the message exactly (signed reasoning).
+    # Kept through dump/load; never sent by the agent itself.
     @[JSON::Field(key: "provider_data")]
     getter provider_data : JSON::Any?
 
@@ -412,8 +403,6 @@ class Agent
 
     # Create a tool-result message from a completed tool call.
     # Convenient shorthand for building manual-dispatch results.
-    # Pass `is_error: true` when the tool failed, so a provider that can
-    # mark errors on the wire does.
     #
     # ```
     # msg = Agent::Message.tool_result(tc, "The weather is 22°C and sunny")
@@ -423,7 +412,6 @@ class Agent
       new(role: Role::Tool, content: content, tool_call_id: tool_call.id, name: tool_call.name, is_error: is_error)
     end
 
-    # Whether this is a tool result that reports an error.
     def error? : Bool
       @is_error == true
     end

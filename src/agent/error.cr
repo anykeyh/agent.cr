@@ -4,7 +4,6 @@ require "http/common"
 class Agent
   # Base error for all Agent-related failures.
   class Error < Exception
-    # Statuses worth retrying: timeout, conflict, rate limit, server error.
     def self.retryable_status?(code : Int32) : Bool
       code.in?(408, 409, 429) || code >= 500
     end
@@ -20,8 +19,7 @@ class Agent
   # Raised when the API returns a non-2xx status code.
   class ApiError < Error
     getter status_code : Int32
-    # The start of the response body (up to BODY_LIMIT bytes), usually the
-    # provider's JSON error.
+    # At most BODY_LIMIT bytes.
     getter body : String?
     getter headers : HTTP::Headers?
 
@@ -31,17 +29,14 @@ class Agent
       super(message)
     end
 
-    # The provider's id for the failed request, for its support team.
     def request_id : String?
       @headers.try { |h| h["x-request-id"]? || h["request-id"]? }
     end
 
-    # Longest wait `#retry_after` reports; anything beyond is clamped to it.
     MAX_RETRY_AFTER = 365.days
 
-    # How long the provider asked to wait: `retry-after-ms`, or
-    # `Retry-After` in seconds or as an HTTP date. A value that isn't a plain
-    # non-negative number or a date is ignored; a past date means now.
+    # `retry-after-ms`, else `Retry-After` (seconds or an HTTP date). Garbage is
+    # ignored and huge values clamped: a provider's header must not crash a turn.
     def retry_after : Time::Span?
       headers = @headers || return
       if ms = plain_number(headers["retry-after-ms"]?)
@@ -65,8 +60,7 @@ class Agent
       seconds >= MAX_RETRY_AFTER.total_seconds ? MAX_RETRY_AFTER : seconds.seconds
     end
 
-    # Rate limits, conflicts and server errors may succeed on a later try.
-    # The provider's `x-should-retry` header, when sent, decides instead.
+    # `x-should-retry`, when sent, overrides the status.
     def retryable? : Bool
       case @headers.try(&.["x-should-retry"]?)
       when "true"  then true
@@ -76,20 +70,13 @@ class Agent
     end
   end
 
-  # Raised when a request was accepted (HTTP 200) but its stream failed: the
-  # provider sent an error event, the connection dropped, the stream ended
-  # before the model finished, or it couldn't be read. `Response#partial?`
-  # says whether output had already streamed.
+  # Any failure after the provider accepted the request (HTTP 200).
   class StreamError < Error
-    # The provider's error code, when it sent one.
     getter code : String?
 
-    # Error codes, besides retryable HTTP statuses, that name a transient
-    # failure (OpenAI and Anthropic spellings).
+    # OpenAI and Anthropic spellings.
     TRANSIENT_CODES = %w[server_error rate_limit_exceeded overloaded_error api_error timeout]
 
-    # Whether the failure may succeed on a later try. It is only acted on
-    # before any output streamed; after that nothing is retried.
     getter? retryable : Bool
 
     def initialize(message : String, @code : String? = nil, cause : Exception? = nil, retryable : Bool? = nil)
@@ -112,10 +99,8 @@ class Agent
     end
   end
 
-  # Raise from a tool callback to show the model why the tool failed. Its
-  # message goes into the tool result verbatim; any other exception is
-  # logged and the model sees only that the tool failed, so internal
-  # details (SQL errors, hosts, tokens) never reach it.
+  # An expected tool failure: its message reaches the model like any
+  # exception's, but it isn't logged.
   class ToolError < Error
   end
 

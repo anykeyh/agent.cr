@@ -81,11 +81,10 @@ class Agent
     @mutex : Sync::Mutex
     @done = false
     @cancelled = false
-    # Waiting: nobody has called #stream yet, so chunks queue in @backlog.
-    # Streaming: chunks go to the channel. Left: the consumer left early,
-    # so chunks are dropped.
+    # Waiting: chunks queue in @backlog for a late #stream. Left: the consumer
+    # went away or read #message, so chunks are dropped.
     @stream_state = StreamState::Waiting
-    @backlog = [] of Chunk
+    @backlog = [] of {ChunkKind, String::Builder}
     @chunks_pushed = 0_i64
     @finish_reason : String?
     @error : Agent::Error?
@@ -144,25 +143,36 @@ class Agent
       synchronize { !@error.nil? }
     end
 
-    # True once any chunk (content, reasoning, tool call) has been produced
-    # for this response, by any model call of the turn.
     def output_started? : Bool
       chunks_pushed > 0
     end
 
-    # True when the response failed or was cancelled after output started:
-    # what was streamed is an incomplete reply, which a UI should mark.
+    # Failed after output streamed: what the caller showed is incomplete.
     def partial? : Bool
       synchronize { !@error.nil? && @chunks_pushed > 0 }
     end
 
-    # Internal: chunks produced so far, across every model call of the turn.
+    # Internal: across every model call of the turn.
     def chunks_pushed : Int64
       synchronize { @chunks_pushed }
     end
 
     # Return the fully assembled message (blocks until ready).
+    #
+    # Drops chunks queued for #stream (bounds memory); #join doesn't, so
+    # #join then #stream still replays.
     def message : Message
+      receive_message
+    ensure
+      synchronize do
+        if @stream_state.waiting?
+          @stream_state = StreamState::Left
+          @backlog = [] of {ChunkKind, String::Builder}
+        end
+      end
+    end
+
+    private def receive_message : Message
       @message ||= begin
         msg = @message_channel.receive
         synchronize { @message = msg }
@@ -185,7 +195,7 @@ class Agent
 
     # Wait for the response to complete (both message and usage).
     def join : Nil
-      message
+      receive_message
       metadata
     end
 
@@ -194,9 +204,9 @@ class Agent
     def stream(& : Chunk -> _) : Nil
       backlog = synchronize do
         @stream_state = StreamState::Streaming
-        @backlog.tap { @backlog = [] of Chunk }
+        @backlog.tap { @backlog = [] of {ChunkKind, String::Builder} }
       end
-      backlog.each { |chunk| yield chunk }
+      backlog.each { |kind, text| yield Chunk.new(text.to_s, kind) }
       loop do
         chunk = @chunk_channel.receive
         yield chunk
@@ -207,9 +217,7 @@ class Agent
       stop_streaming
     end
 
-    # A consumer that leaves #stream early (break, or an exception such as a
-    # disconnected client) must not leave the agent fiber blocked on a full
-    # buffer: stop accepting chunks and drain what is queued.
+    # Otherwise a consumer that leaves early blocks the agent fiber on a full channel.
     private def stop_streaming : Nil
       synchronize { @stream_state = StreamState::Left }
       loop do
@@ -222,13 +230,17 @@ class Agent
       end
     end
 
+    # A tool call name stays its own chunk: two calls' names must not join.
+    private def queue(chunk : Chunk) : Nil
+      last = @backlog.last?
+      if last && last[0] == chunk.kind && !chunk.kind.tool_call_name?
+        last[1] << chunk.text
+      else
+        @backlog << {chunk.kind, String::Builder.new.tap(&.<<(chunk.text))}
+      end
+    end
+
     # Internal: push a chunk (safe to call from any fiber).
-    #
-    # Until #stream is called, chunks queue in memory without blocking, so
-    # a caller that starts streaming late still gets every chunk, and one
-    # that only calls #message never blocks the agent fiber. While #stream
-    # runs, chunks go through the 256-slot channel and the fiber blocks if
-    # the consumer falls behind. After the consumer leaves, they are dropped.
     def push_chunk(chunk : Chunk) : Nil
       if handler = @chunk_handler
         chunk = handler.call(chunk)
@@ -237,7 +249,7 @@ class Agent
       queued = synchronize do
         @chunks_pushed += 1
         case @stream_state
-        in .waiting?   then @backlog << chunk; true
+        in .waiting?   then queue(chunk); true
         in .left?      then true
         in .streaming? then false
         end
@@ -266,8 +278,7 @@ class Agent
 
     # Internal: signal that the response failed with an error.
     # Stores the error and sends an error message through the normal channels
-    # so consumers can still call #message. `usage` is what the turn's
-    # provider calls consumed before the failure.
+    # so consumers can still call #message.
     def finish_with_error(err : Agent::Error, usage : Usage = Usage.new) : Nil
       error_msg = Message.new(role: Role::Assistant, content: "Agent error: #{err.message}")
 

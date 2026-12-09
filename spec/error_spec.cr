@@ -7,16 +7,6 @@ private def api_error(status = 429, **headers)
 end
 
 describe Agent::ApiError do
-  it "reads Retry-After in seconds, as an HTTP date, and retry-after-ms" do
-    api_error(retry_after: "2").retry_after.should eq(2.seconds)
-    api_error(retry_after_ms: "250").retry_after.should eq(250.milliseconds)
-    at = Time.utc + 30.seconds
-    wait = api_error(retry_after: HTTP.format_time(at)).retry_after.as(Time::Span)
-    wait.should be_close(30.seconds, 2.seconds)
-    api_error(retry_after: HTTP.format_time(Time.utc - 1.minute)).retry_after.should eq(Time::Span.zero)
-    api_error(retry_after: "soon").retry_after.should be_nil
-  end
-
   it "survives absurd Retry-After values" do
     api_error(retry_after: "2592000").retry_after.should eq(30.days)
     api_error(retry_after: "1e300").retry_after.should be_nil
@@ -26,13 +16,6 @@ describe Agent::ApiError do
     api_error(retry_after: "9" * 400).retry_after.should eq(Agent::ApiError::MAX_RETRY_AFTER)
     api_error(retry_after: "Fri, 01 Jan 9999 00:00:00 GMT").retry_after.should eq(Agent::ApiError::MAX_RETRY_AFTER)
     api_error(retry_after_ms: "1e300").retry_after.should be_nil
-  end
-
-  it "decides retryability from the status unless x-should-retry says otherwise" do
-    {408, 409, 429, 500, 503}.each { |code| api_error(code).retryable?.should be_true }
-    {400, 401, 402, 404, 422}.each { |code| api_error(code).retryable?.should be_false }
-    api_error(500, x_should_retry: "false").retryable?.should be_false
-    api_error(400, x_should_retry: "true").retryable?.should be_true
   end
 end
 

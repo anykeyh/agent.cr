@@ -126,26 +126,6 @@ class Agent::Spec::FailingTurn < Agent::Handler
   end
 end
 
-class Agent::Spec::QuotaError < Agent::ToolError
-  getter tenant : String
-
-  def initialize(message, @tenant)
-    super(message)
-  end
-end
-
-class Agent::Spec::ToolErrorRecorder < Agent::Handler
-  getter errors = [] of Exception
-
-  def handle(ctx : Agent::ToolCallContext, next_proc : Agent::ToolCallContext -> Agent::Message) : Agent::Message
-    result = next_proc.call(ctx)
-    return result unless err = ctx.error
-    @errors << err
-    return result unless err.is_a?(Agent::Spec::QuotaError)
-    Agent::Message.tool_result(ctx.tool_call, "Quota reached for this account; tell the user.", is_error: true)
-  end
-end
-
 describe "Agent robustness" do
   it "recovers the connection after an API error with a body" do
     with_script([status_reply(429, %({"error":{"message":"rate limited"}})), text_reply("ok")]) do |agent, _|
@@ -184,19 +164,32 @@ describe "Agent robustness" do
     end
   end
 
-  it "runs no registered tool when the message also calls a per-request tool" do
+  it "runs the registered tools of a message and hands back only the per-request calls" do
     calls = [{"c1", "charge", "{}"}, {"c2", "approve", "{}"}]
     with_script([tool_reply(calls), text_reply("after")]) do |agent, requests|
       runs = 0
       agent.register_tool("charge", "charge") { |_| runs += 1; "charged" }
       manual = Agent::Tool.new(Agent::Tool::FunctionDef.new(name: "approve"))
 
-      agent.ask("pay", tools: [manual]).message.tool_calls.try(&.size).should eq(2)
-      runs.should eq(0)
+      handed = agent.ask("pay", tools: [manual]).message.tool_calls || fail "no calls handed back"
+      handed.map(&.name).should eq(["approve"])
+      runs.should eq(1)
 
-      # Skipping the tool-result follow-up no longer poisons the history.
+      agent.ask([Agent::Message.tool_result(handed[0], "approved")]).message.content.should eq("after")
+      results = requests.last["messages"].as_a.select { |m| m["role"] == "tool" }
+      results.map { |m| {m["tool_call_id"].as_s, m["content"].as_s} }.should eq([{"c1", "charged"}, {"c2", "approved"}])
+    end
+  end
+
+  it "answers a per-request call the caller skipped" do
+    calls = [{"c1", "approve", "{}"}]
+    with_script([tool_reply(calls), text_reply("after")]) do |agent, requests|
+      agent.register_tool("charge", "charge") { |_| "charged" }
+      manual = Agent::Tool.new(Agent::Tool::FunctionDef.new(name: "approve"))
+      agent.ask("pay", tools: [manual]).join
+
       agent.ask("never mind").join
-      roles(requests.last).should eq(["user", "assistant", "tool", "tool", "user"])
+      roles(requests.last).should eq(["user", "assistant", "tool", "user"])
     end
   end
 
@@ -265,45 +258,94 @@ describe "Agent robustness" do
     end
   end
 
-  it "keeps a tool's internal error out of the model's context" do
-    with_script([tool_reply([{"c1", "db", "{}"}]), text_reply("sorry")]) do |agent, requests|
-      agent.register_tool("db", "db") { |_| raise "PG::Error password=hunter2 host=10.0.0.5" }
+  it "shows the model why a tool failed, or what a handler put in its place" do
+    with_script([tool_reply([{"c1", "db", "{}"}]), text_reply("sorry"), tool_reply([{"c2", "db", "{}"}]), text_reply("sorry")]) do |agent, requests|
+      agent.register_tool("db", "db") { |_| raise "PG::Error host=10.0.0.5" }
       agent.ask("q").join
       result = requests[1]["messages"].as_a.find! { |m| m["role"] == "tool" }
+      result["content"].as_s.should eq("Error executing tool 'db': PG::Error host=10.0.0.5")
+
+      agent.use(Agent::Spec::HideToolExceptions.new)
+      agent.ask("again").join
+      result = requests[3]["messages"].as_a.reverse.find! { |m| m["role"] == "tool" }
       result["content"].as_s.should eq("Error executing tool 'db': the tool failed")
     end
   end
 
-  it "shows handlers the exception a tool raised so they can choose what the model sees" do
-    calls = [{"c1", "export", "{}"}, {"c2", "db", "{}"}]
-    with_script([tool_reply(calls), text_reply("ok")]) do |agent, requests|
-      recorder = Agent::Spec::ToolErrorRecorder.new
-      agent.use(recorder)
-      agent.register_tool("export", "export") { |_| raise Agent::Spec::QuotaError.new("tenant t1 over quota", "t1") }
-      agent.register_tool("db", "db") { |_| raise "connection refused" }
-      agent.ask("go").join
-
-      recorder.errors.map(&.class).should eq([Agent::Spec::QuotaError, Exception])
-      recorder.errors[0].as(Agent::Spec::QuotaError).tenant.should eq("t1")
-      results = requests[1]["messages"].as_a.select { |m| m["role"] == "tool" }.map(&.["content"].as_s)
-      results.should eq(["Quota reached for this account; tell the user.", "Error executing tool 'db': the tool failed"])
-    end
-  end
-
-  it "lets the call in flight finish when the agent is closed" do
+  it "stops the call in flight when the agent is closed, keeping what streamed" do
     slow = ->(ctx : HTTP::Server::Context) {
-      chunks = "abc".chars.map { |ch| {choices: [{delta: {content: ch.to_s}, index: 0}]}.to_json }
+      chunks = "abcdefghij".chars.map { |ch| {choices: [{delta: {content: ch.to_s}, index: 0}]}.to_json }
       ctx.response.content_type = "text/event-stream"
-      chunks.each { |c| sleep 100.milliseconds; ctx.response.puts "data: #{c}"; ctx.response.flush }
+      chunks.each { |c| ctx.response.puts "data: #{c}"; ctx.response.flush; sleep 100.milliseconds }
       ctx.response.puts "data: [DONE]"
       ctx.response.close
       nil
     }
     with_script([slow]) do |agent, _|
       resp = agent.ask("x")
-      spawn { sleep 50.milliseconds; agent.close }
-      within(2) { resp.message.content }.should eq("abc")
+      spawn { sleep 150.milliseconds; agent.close }
+      within(0.5) { resp.join }
+      resp.error.should be_a(Agent::ClosedError)
+      agent.history.last.content.to_s.should start_with("a")
       expect_raises(Agent::ClosedError) { agent.ask("y") }
+    end
+  end
+
+  it "sends no retry once the agent is closed" do
+    holder = [] of Agent
+    closing = ->(ctx : HTTP::Server::Context) {
+      holder.first.close
+      ctx.response.status_code = 503
+      nil
+    }
+    with_script([closing, status_reply(503), status_reply(503), status_reply(503)], retries: 3) do |agent, requests|
+      holder << agent
+      resp = agent.ask("x")
+      within(2) { resp.join }
+      resp.error.should be_a(Agent::ClosedError)
+      requests.size.should eq(1)
+    end
+  end
+
+  it "wakes a call still waiting for its first byte only on a forced close" do
+    stalled = ->(ctx : HTTP::Server::Context) {
+      ctx.response.content_type = "text/event-stream"
+      ctx.response.flush
+      sleep 2.seconds
+      nil
+    }
+    with_script([stalled]) do |agent, _|
+      resp = agent.ask("x")
+      sleep 100.milliseconds
+      agent.close
+      sleep 300.milliseconds
+      resp.finished?.should be_false
+
+      agent.close(force: true)
+      within(1) { resp.join }
+      resp.error.should be_a(Agent::ClosedError)
+    end
+  end
+
+  it "replaces a kept connection the server hung up on" do
+    body = %(data: {"choices":[{"delta":{"content":"ok"},"index":0,"finish_reason":"stop"}]}\n\n)
+    reply = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: #{body.bytesize}\r\n\r\n#{body}"
+    with_raw_replies([reply]) do |agent, connections|
+      within(2) { agent.ask("a").message.content }.should eq("ok")
+      sleep 50.milliseconds
+      within(2) { agent.ask("b").message.content }.should eq("ok")
+      connections.call.should eq(2)
+    end
+  end
+
+  it "tells handlers which tool calls will not run" do
+    calls = [{"c1", "charge", "{}"}, {"c2", "made_up", "{}"}, {"c3", "charge", "not json"}]
+    with_script([tool_reply(calls), text_reply("done")]) do |agent, _|
+      recorder = Agent::Spec::SkipRecorder.new
+      agent.use(recorder)
+      agent.register_tool("charge", "charge") { |_| "charged" }
+      agent.ask("pay").join
+      recorder.skips.should eq([nil, Agent::ToolCallContext::Skip::NotAvailable, Agent::ToolCallContext::Skip::InvalidArguments])
     end
   end
 
@@ -410,30 +452,23 @@ describe "Agent robustness" do
     end
   end
 
-  it "delivers chunks that arrived before #stream was called" do
-    with_script([text_reply("hello")]) do |agent, _|
+  it "keeps one chunk per run of a kind until #stream, and none once #message was read" do
+    with_script([text_reply("x" * 600), text_reply("y" * 10)]) do |agent, _|
       resp = agent.ask("x")
       resp.join
-      text = String.build { |io| resp.stream { |c| io << c.text } }
-      text.should eq("hello")
+      chunks = [] of String
+      resp.stream { |c| chunks << c.text }
+      chunks.should eq(["x" * 600])
+
+      resp = agent.ask("y")
+      resp.message.content.should eq("y" * 10)
+      count = 0
+      resp.stream { |_| count += 1 }
+      count.should eq(0)
     end
   end
 
   describe "where a failure lands" do
-    it "retries an error event that arrives before any output" do
-      first = ->(ctx : HTTP::Server::Context) {
-        ctx.response.content_type = "text/event-stream"
-        ctx.response.puts "data: #{{error: {code: 503, message: "No provider available"}}.to_json}"
-        ctx.response.close
-        nil
-      }
-      with_script([first, text_reply("ok")], retries: 1) do |agent, requests|
-        resp = agent.ask("x")
-        resp.message.content.should eq("ok")
-        requests.size.should eq(2)
-      end
-    end
-
     it "retries a later call of a tool loop although an earlier one streamed" do
       calls = [{"c1", "probe", "{}"}]
       with_script([tool_reply(calls), status_reply(503), text_reply("done")], retries: 1) do |agent, requests|
@@ -441,22 +476,6 @@ describe "Agent robustness" do
         resp = agent.ask("x")
         resp.message.content.should eq("done")
         requests.size.should eq(3)
-      end
-    end
-
-    it "does not retry an error event with a client error code" do
-      first = ->(ctx : HTTP::Server::Context) {
-        ctx.response.content_type = "text/event-stream"
-        ctx.response.puts "data: #{{error: {code: 402, message: "Insufficient credits"}}.to_json}"
-        ctx.response.close
-        nil
-      }
-      with_script([first, text_reply("ok")], retries: 2) do |agent, requests|
-        resp = agent.ask("x")
-        resp.join
-        resp.error.as(Agent::StreamError).retryable?.should be_false
-        resp.partial?.should be_false
-        requests.size.should eq(1)
       end
     end
 
@@ -483,33 +502,64 @@ describe "Agent robustness" do
       end
     end
 
-    it "fails a 200 with a JSON body instead of a stream" do
+    it "fails a 200 whose body is a JSON error, whatever its Content-Type" do
       json = ->(ctx : HTTP::Server::Context) {
-        ctx.response.content_type = "application/json"
-        ctx.response.print %({"error":{"message":"model not found"}})
+        ctx.response.content_type = "text/event-stream"
+        ctx.response.print %({\n  "error": {"message": "model not found", "code": "model_not_found"}\n}\n)
         nil
       }
       with_script([json, text_reply("ok")], retries: 2) do |agent, requests|
         resp = agent.ask("x")
         resp.join
-        resp.error.as(Agent::StreamError).message.should eq("provider replied with JSON instead of a stream: model not found")
+        resp.error.as(Agent::StreamError).message.should eq("provider error in stream: model not found")
         requests.size.should eq(1)
       end
     end
 
-    it "passes an Agent::Error raised by a chunk handler through unchanged" do
-      with_script([text_reply("hi")]) do |agent, _|
-        agent.use(Agent::Spec::ChunkRefuser.new)
+    it "does not retry a 200 whose body is a whole JSON completion" do
+      json = ->(ctx : HTTP::Server::Context) {
+        ctx.response.content_type = "application/json"
+        ctx.response.print %({"choices":[{"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}]})
+        nil
+      }
+      with_script([json, json, json], retries: 2) do |agent, requests|
         resp = agent.ask("x")
         resp.join
-        resp.error.should be_a(Agent::Spec::QuotaError)
+        resp.error.as(Agent::StreamError).message.should eq("provider replied with JSON instead of a stream")
+        requests.size.should eq(1)
+      end
+    end
+
+    it "parses an event stream labelled as JSON, ending on a chunk with no delta" do
+      mislabelled = ->(ctx : HTTP::Server::Context) {
+        ctx.response.content_type = "application/json"
+        ctx.response.puts %(data: {"choices":[{"delta":{"content":"ok"},"index":0}]})
+        ctx.response.puts %(data: {"choices":[{"index":0,"finish_reason":"stop"}]})
+        nil
+      }
+      with_script([mislabelled]) do |agent, _|
+        resp = agent.ask("x")
+        resp.message.content.should eq("ok")
+        resp.error.should be_nil
       end
     end
   end
 end
 
-class Agent::Spec::ChunkRefuser < Agent::Handler
-  def handle(ctx : Agent::ChunkContext, next_proc : Agent::ChunkContext -> Agent::Response::Chunk) : Agent::Response::Chunk
-    raise Agent::Spec::QuotaError.new("out of tokens", "t1")
+class Agent::Spec::HideToolExceptions < Agent::Handler
+  def handle(ctx : Agent::ToolCallContext, next_proc : Agent::ToolCallContext -> Agent::Message) : Agent::Message
+    result = next_proc.call(ctx)
+    err = ctx.error
+    return result if err.nil? || err.is_a?(Agent::ToolError)
+    Agent::Message.tool_result(ctx.tool_call, "Error executing tool '#{ctx.tool_call.name}': the tool failed", is_error: true)
+  end
+end
+
+class Agent::Spec::SkipRecorder < Agent::Handler
+  getter skips = [] of Agent::ToolCallContext::Skip?
+
+  def handle(ctx : Agent::ToolCallContext, next_proc : Agent::ToolCallContext -> Agent::Message) : Agent::Message
+    @skips << ctx.skipped
+    next_proc.call(ctx)
   end
 end

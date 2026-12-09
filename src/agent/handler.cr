@@ -23,15 +23,24 @@ class Agent
 
   # Mutable context for a single tool call, before execution.
   # `response` is provided so a handler can cancel the in-flight request.
-  # After `next_proc` returns, `error` holds the exception the callback
-  # raised, if any: a handler can record it, or match on an `Agent::ToolError`
-  # subclass and return a different result for the model.
+  # `error` is set when `next_proc` returns, if the callback raised.
+  # `skipped` says the callback won't run (cancelled, closed, unknown tool, bad
+  # arguments): a handler that acts before `next_proc`, like an approval
+  # prompt, should pass such a call through.
   class ToolCallContext
+    enum Skip
+      Cancelled
+      Closed
+      NotAvailable
+      InvalidArguments
+    end
+
     property tool_call : ToolCall
     property response : Response
     property error : Exception?
+    getter skipped : Skip?
 
-    def initialize(@tool_call, @response)
+    def initialize(@tool_call, @response, @skipped = nil)
     end
   end
 

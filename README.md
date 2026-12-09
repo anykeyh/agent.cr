@@ -70,6 +70,8 @@ puts resp.message.content
 puts "Used #{resp.metadata.total_tokens} tokens"
 ```
 
+Chunks that arrive before `#stream` wait for it, so `resp.join` then `resp.stream` replays the reply. After `#message`, `#stream` yields nothing.
+
 ### Chunk kinds
 
 Each chunk is tagged with its origin via `chunk.kind`:
@@ -200,15 +202,15 @@ puts resp.message.content # => "The weather in Paris is sunny."
 
 You can `register_tool` multiple times. All registered tools are merged into every request automatically. If a per-request tool has the same name as a registered tool, the registered callback wins.
 
-When the model calls a tool that isn't registered or is disabled, the agent answers that call with an error result and the model carries on. When a message calls a tool passed with `ask(tools:)`, the agent runs none of its tools and hands the whole message back to you to dispatch.
+When the model calls a tool that isn't registered or is disabled, the agent answers that call with an error result and the model carries on. When a message also calls a tool passed with `ask(tools:)`, the agent runs the registered ones and hands back only your calls in `resp.message.tool_calls`; answer them with `agent.ask(results)`.
 
-A callback that raises gives the model an error result. Only the message of an `Agent::ToolError` is shown to the model; any other exception is logged, and the model sees only that the tool failed, so internal details never reach it:
+A callback that raises gives the model an error result with the exception's message. Raise `Agent::ToolError` for expected failures; other exceptions are also logged:
 
 ```crystal
 agent.register_tool("get_weather", ...) do |args|
   city = args["city"].as_s
   raise Agent::ToolError.new("Unknown city '#{city}'") unless known?(city)
-  fetch_weather(city) # a network error here reaches the model as "the tool failed"
+  fetch_weather(city)
 end
 ```
 
@@ -237,6 +239,31 @@ class ToolFailures < Agent::Handler
       result
     end
   end
+end
+```
+
+To keep library internals (hosts, paths) away from the model, replace the result of anything that isn't a `ToolError`:
+
+```crystal
+class HideToolExceptions < Agent::Handler
+  def handle(ctx : Agent::ToolCallContext, next_proc) : Agent::Message
+    result = next_proc.call(ctx)
+    err = ctx.error
+    return result if err.nil? || err.is_a?(Agent::ToolError)
+    Agent::Message.tool_result(ctx.tool_call, "Error executing tool '#{ctx.tool_call.name}': the tool failed", is_error: true)
+  end
+end
+
+agent.use(HideToolExceptions.new)
+```
+
+Calls that won't run (cancelled, closed, unknown tool, invalid arguments) also pass through `ToolCallContext` handlers, with `ctx.skipped` saying why. A handler that acts before `next_proc`, such as an approval prompt, should pass them through:
+
+```crystal
+def handle(ctx : Agent::ToolCallContext, next_proc) : Agent::Message
+  return next_proc.call(ctx) if ctx.skipped
+  raise Agent::ToolError.new("not approved") unless approve?(ctx.tool_call)
+  next_proc.call(ctx)
 end
 ```
 
@@ -615,16 +642,18 @@ config = Agent::Config.new(
 
 If a provider stream stalls past these budgets the agent raises
 `Agent::IdleTimeoutError` (with `.phase = :first_byte` or `:idle`) and the
-HTTP connection is rebuilt to avoid reusing a socket in an unknown state.
+HTTP connection is closed rather than reused.
 Cancellation wins over timeout when both fire (see `process_request_loop`).
 
 ### Cleanup
 
-Close the agent when done to shut down the background fiber and release the HTTP connection pool. **Important:** Dropping the reference without calling `#close` leaks the background fiber — it will block indefinitely waiting for requests on its channel.
+Close the agent when done to shut down the background fiber and release its HTTP connection. **Important:** Dropping the reference without calling `#close` leaks the background fiber — it will block indefinitely waiting for requests on its channel.
 
 ```crystal
 agent.close
 ```
+
+A request in flight stops at the next line of its stream and ends with `Agent::ClosedError`. One still waiting for its first byte waits until a byte arrives or the read times out; `agent.close(force: true)` stops it at once. A running tool callback is not interrupted.
 
 ### Prompt caching
 

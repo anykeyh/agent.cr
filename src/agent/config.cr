@@ -17,9 +17,7 @@ class Agent
     # Explicit prompt cache key. If nil, Agent auto-generates one as
     # "agent-cr:<16-char-hex>" from its own session_id.
     getter prompt_cache_key : String?
-    # Ask the provider for token counts on streamed completions
-    # (`stream_options: {include_usage: true}` for OpenAI-compatible APIs).
-    # On by default; off for a server that rejects the field.
+    # Sends `stream_options.include_usage`; off for servers that reject it.
     getter? include_usage : Bool
 
     # --- Per-read SSE timeout knobs ---
@@ -43,13 +41,11 @@ class Agent
     # read and subsequent reads fall back to `idle_byte_timeout`.
     getter? compute_first_byte_timeout : Bool
 
-    # Retries of a model call that fails transiently before it streamed any
-    # output (connection error, 408/409/429/5xx, a cut-off stream). 0 turns
-    # retrying off.
+    # Retries of a transient failure, only before any output streamed.
     getter max_retries : Int32
     # First backoff; it doubles per retry, with jitter.
     getter retry_base_delay : Time::Span
-    # Longest wait before a retry. A `Retry-After` beyond it isn't retried.
+    # A `Retry-After` beyond this isn't waited out: the call fails.
     getter retry_max_delay : Time::Span
 
     # Cached parsed URI — computed once at construction.

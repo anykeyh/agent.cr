@@ -28,7 +28,7 @@ class Agent
 
   @request_channel : Channel(Request)
   @fiber : Fiber
-  @state_mutex : Sync::Mutex # protects @closed
+  @state_mutex : Sync::Mutex # protects @closed and @connection
   @closed = false
 
   # Protected shared state via Sync::Exclusive.
@@ -37,12 +37,9 @@ class Agent
   @history : Sync::Exclusive(Array(Message))
   @registered_tools : Sync::Exclusive(Hash(String, NamedTuple(tool: Tool, callback: (Hash(String, JSON::Any) -> String)?, enabled: Bool)))
 
-  # Persistent HTTP client for connection pooling across requests.
-  @http_client : HTTP::Client
-  # The per-read timeout value that was last applied to @http_client's socket at
-  # open time. Used by #apply_client_read_timeout to decide whether the client
-  # must be rebuilt so a new timeout value actually takes effect on the socket.
-  @applied_read_timeout : Time::Span?
+  @connection : Connection?
+  @idle : {Connection, Time::Instant}?
+  @tls : OpenSSL::SSL::Context::Client?
   # The provider handles all wire-format concerns.
   @provider : Provider::Base
   # Chain of handler decorators.
@@ -58,8 +55,6 @@ class Agent
     )
     @state_mutex = Sync::Mutex.new
     @provider = provider || Provider::OpenAI.new(@config, @cache_key)
-    @applied_read_timeout = nil
-    @http_client = build_http_client
     @handlers = ChainHandler.new
     @fiber = spawn { run_loop }
   end
@@ -140,14 +135,19 @@ class Agent
   # Any pending or future #ask calls will get a closed-error response.
   # Safe to call multiple times.
   #
-  # A request in flight finishes its current provider call; the turn then
-  # ends with a closed error instead of continuing its tool loop. The agent
-  # fiber releases the HTTP client and provider as it exits: closing a TLS
-  # socket from here, while that fiber is mid-read on it, would re-enter
-  # OpenSSL.
-  def close : Nil
-    @state_mutex.synchronize { return if @closed; @closed = true }
-    @request_channel.close
+  # A request in flight stops at its next SSE line, retry or tool call, with
+  # `ClosedError`. One still waiting for its first byte waits for the read
+  # timeout unless `force: true` shuts its TCP socket down. A running tool
+  # callback is not interrupted.
+  def close(force : Bool = false) : Nil
+    # Under the lock: once the agent fiber has closed the socket, its fd may
+    # belong to another one. Never close it from here: on TLS that re-enters
+    # OpenSSL mid-read.
+    already = @state_mutex.synchronize do
+      @connection.try(&.shutdown) if force
+      @closed.tap { @closed = true }
+    end
+    @request_channel.close unless already
   end
 
   # Send a user message and return a Response immediately.
@@ -419,7 +419,8 @@ class Agent
     # agent fiber exits on close — any fiber blocked in a send to the
     # request channel will also see ClosedError and raise to its caller.
   ensure
-    @http_client.close
+    discard_connection
+    @idle.try(&.[0].close)
     @provider.close
   end
 
@@ -435,12 +436,8 @@ class Agent
     tools = request.tools
     max_iter = @config.max_tool_iterations
     iteration = 0
-    # History size before this turn, so a failed first call can be rolled back.
     start_size : Int32? = nil
 
-    # Accumulates each iteration's usage so `Response#metadata` reports the
-    # whole turn — every provider call of the tool loop — not just the
-    # finishing iteration's counts. Reported on failure too.
     total_usage = Usage.new
 
     begin
@@ -468,10 +465,7 @@ class Agent
         msg, usage, finish_reason = http_post_stream(messages, tools, response, total_usage)
         total_usage = total_usage + usage
 
-        # Cancellation is a user-initiated abort, not a failure: the partial
-        # assistant reply and the user's messages are real conversation context
-        # and must be preserved so the next #ask has continuity.
-        if response.cancelled?
+        if stopped?(response)
           handle_cancellation(msg, response, total_usage)
           break
         end
@@ -486,25 +480,31 @@ class Agent
         # Append the assistant message to history under the lock.
         @history.lock { |h| h << msg }
 
-        # Done unless the loop runs this message's tools itself.
-        tool_calls = auto_tool_calls(msg, tools)
-        unless tool_calls
+        tool_calls, hand_back = auto_tool_calls(msg, tools)
+        if tool_calls.empty?
           trim_history!
           response.finish(msg, total_usage, finish_reason: finish_reason)
           break
         end
 
         results = execute_registered_tools(tool_calls, response)
-
-        # Append tool results to history under the lock, then rebuild messages for next iteration.
         @history.lock(&.concat(results))
+
+        # History keeps the whole message; the caller's #ask(tool_results) completes it.
+        unless hand_back.empty?
+          handed = Message.new(
+            role: msg.role, content: msg.content, content_parts: msg.content_parts, tool_calls: hand_back,
+            reasoning: msg.reasoning, provider_data: msg.provider_data,
+          )
+          response.finish(handed, total_usage, finish_reason: finish_reason)
+          break
+        end
+
         history_snapshot = @history.lock(&.dup)
         messages = build_messages(history_snapshot, [] of Message)
       end
     rescue ex
-      # Anything escaping the loop (a handler, a provider, a tool schema) must
-      # finish the response; an unhandled exception would kill this fiber and
-      # hang every caller.
+      # An exception escaping here would kill the fiber and hang every caller.
       Log.error(exception: ex) { "Agent: request failed" } unless ex.is_a?(Agent::Error)
       err = ex.is_a?(Agent::Error) ? ex : Agent::Error.new(ex.message || ex.class.name, cause: ex)
       rollback_failed_turn(start_size, request.new_messages.size) unless response.finished?
@@ -512,19 +512,14 @@ class Agent
     end
   end
 
-  # A turn that fails before the model replied produced nothing: drop the
-  # messages it added. Once a reply is in history, tools may have run, so
-  # the turn is kept; any call left unanswered is answered at the start of
-  # the next turn.
+  # Only a turn with no reply yet is rolled back: after one, tools may have run.
   private def rollback_failed_turn(start_size : Int32?, added : Int32) : Nil
     return unless start_size
     @history.lock { |h| h.pop(h.size - start_size) if start_size < h.size <= start_size + added }
   end
 
-  # Give every tool call of the last assistant message that has no result
-  # (and none among `incoming`) an error result, so the next request is valid.
-  # This happens when a caller skips the #ask(tool_results) follow-up or a
-  # turn fails midway through its tools.
+  # Answers unanswered tool calls so the next request is valid (the caller
+  # skipped #ask(tool_results), or a turn failed midway).
   private def close_dangling_tool_calls(history : Array(Message), incoming : Array(Message)) : Nil
     idx = history.rindex { |m| m.role == Role::Assistant } || return
     calls = history[idx].tool_calls || return
@@ -544,30 +539,20 @@ class Agent
     end
   end
 
-  # The tool calls the loop should execute, or nil to hand the message back
-  # to the caller: no tool calls, auto-execution off, no registered tools,
-  # or a call to a tool passed to #ask(tools:) that is not an enabled
-  # registered one. Such a call is the caller's to dispatch, so the whole
-  # message goes back before anything runs; no registered tool runs and
-  # then has its result discarded.
-  # NOTE: The assistant(tool_calls) is already in @history. The caller
-  # should follow up with #ask(tool_results); any call left unanswered gets
-  # an error result at the start of the next turn.
-  private def auto_tool_calls(msg : Message, tools : Array(Tool)?) : Array(ToolCall)?
+  # {run, hand back}. Calls to an unknown tool run, to get an error result.
+  private def auto_tool_calls(msg : Message, tools : Array(Tool)?) : {Array(ToolCall), Array(ToolCall)}
+    none = {[] of ToolCall, [] of ToolCall}
     tool_calls = msg.tool_calls
-    return if tool_calls.nil? || tool_calls.empty? || !@config.auto_execute_tools?
+    return none if tool_calls.nil? || tool_calls.empty? || !@config.auto_execute_tools?
 
     enabled = @registered_tools.lock do |t|
       next if t.empty?
       t.select { |_, v| v[:enabled] }.keys.to_set
     end
-    return unless enabled
+    return none unless enabled
 
-    if tools
-      request_names = tools.map(&.function.name).to_set
-      return if tool_calls.any? { |tc| request_names.includes?(tc.name) && !enabled.includes?(tc.name) }
-    end
-    tool_calls
+    request_names = tools.try(&.map(&.function.name).to_set) || Set(String).new
+    tool_calls.partition { |tc| enabled.includes?(tc.name) || !request_names.includes?(tc.name) }
   end
 
   # Preserve the canceled turn in history.
@@ -576,8 +561,7 @@ class Agent
   # content was streamed before the cancel is real conversation context and is
   # appended to history so the next #ask has continuity (the user's question
   # was already appended at the start of #process_request_loop and is kept).
-  # Tool calls are dropped: they never ran, and their arguments may be cut
-  # off mid-stream. The response is then finished with a CancelledError.
+  # Tool calls are dropped: they never ran, and their arguments may be cut off.
   private def handle_cancellation(partial_msg : Message, response : Response, usage : Usage) : Nil
     kept = if partial_msg.has_tool_calls?
              Message.new(role: Role::Assistant, content: partial_msg.content, reasoning: partial_msg.reasoning)
@@ -586,19 +570,26 @@ class Agent
            end
     @history.lock { |h| h << kept } unless kept.content.nil?
     trim_history!
-    response.finish_with_error(CancelledError.new, usage)
+    response.finish_with_error(stop_error(response), usage)
+  end
+
+  private def closed? : Bool
+    @state_mutex.synchronize { @closed }
+  end
+
+  private def stopped?(response : Response) : Bool
+    response.cancelled? || closed?
+  end
+
+  private def stop_error(response : Response) : Agent::Error
+    response.cancelled? ? CancelledError.new : ClosedError.new
   end
 
   # Checks performed at the top of each tool-resolution iteration.
   # Returns true (and finishes the response) if the loop should break.
   private def preflight_bailout?(response : Response, iteration : Int32, max_iter : Int32?, usage : Usage) : Bool
-    if @state_mutex.synchronize { @closed }
-      response.finish_with_error(Agent::Error.new("Agent was closed"), usage)
-      return true
-    end
-
-    if response.cancelled?
-      response.finish_with_error(CancelledError.new, usage)
+    if stopped?(response)
+      response.finish_with_error(stop_error(response), usage)
       return true
     end
 
@@ -614,11 +605,8 @@ class Agent
   # Trim history to respect max_history config, applied only after a
   # complete user->assistant turn (not during intermediate tool-call steps).
   #
-  # A turn is a user message and everything up to the next user message:
-  # the assistant's reply, and with tools, its tool-call messages and their
-  # results. The oldest turns are dropped whole until at most `max_history`
-  # remain, so the kept history always starts at a user message and no
-  # tool result is ever left without the assistant message that called it.
+  # Whole turns (a user message up to the next) are dropped, so no tool
+  # result loses the assistant message that called it.
   private def trim_history! : Nil
     @history.replace do |h|
       max = @config.max_history
@@ -633,105 +621,60 @@ class Agent
     end
   end
 
-  # Execute all tool calls that have registered callbacks.
-  # Returns one tool-result message per call. A call to a tool that is not
-  # registered or is disabled (usually a hallucinated name) gets an error
-  # result so the model can correct itself.
-  # If a callback raises, the error is caught and returned as a tool-result
-  # message, so the agent fiber never dies. Only an `Agent::ToolError`'s
-  # message reaches the model; anything else is logged.
   private def execute_registered_tools(tool_calls : Array(ToolCall), response : Response) : Array(Message)
-    results = [] of Message
+    tool_calls.map { |tc| execute_tool_call(tc, response) }
+  end
 
-    tool_calls.each do |tc|
-      # A cancel stops the remaining calls; each still gets a result so the
-      # history stays valid.
-      if response.cancelled?
-        results << Message.tool_result(tc, "Error: cancelled before this tool ran", is_error: true)
-        next
-      end
-
-      entry = @registered_tools.lock { |t| t[tc.name]? }
-      if entry.nil? || !entry[:enabled]
-        results << Message.new(
-          role: Role::Tool,
-          content: "Error: tool '#{tc.name}' is not available",
-          tool_call_id: tc.id,
-          name: tc.name,
-          is_error: true,
-        )
-        next
-      end
-
-      # Parse the JSON arguments string into a hash for the callback.
-      args_hash = begin
-        parsed = JSON.parse(tc.arguments)
-        parsed.as_h? || {} of String => JSON::Any
-      rescue JSON::ParseException
-        error_msg = Message.new(
-          role: Role::Tool,
-          content: "Error parsing arguments for tool '#{tc.name}': invalid JSON",
-          tool_call_id: tc.id,
-          name: tc.name,
-          is_error: true,
-        )
-        # Run the failure through the handler chain like a normal tool run,
-        # so handlers can trace it. The chain leaf returns the error message.
-        results << @handlers.decorate(ToolCallContext.new(tc, response)) { |_ctx| error_msg }
-        next
-      end
-
-      # Validate arguments against the tool's parameter schema.
-      if params_schema = entry[:tool].function.parameters
-        errors = validate_tool_args(tc.name, args_hash, params_schema)
-        unless errors.empty?
-          error_msg = Message.new(
-            role: Role::Tool,
-            content: "Error validating arguments for tool '#{tc.name}': #{errors.join("; ")}",
-            tool_call_id: tc.id,
-            name: tc.name,
-            is_error: true,
-          )
-          # Run the failure through the handler chain like a normal tool run,
-          # so handlers can trace it. The chain leaf returns the error message.
-          results << @handlers.decorate(ToolCallContext.new(tc, response)) { |_ctx| error_msg }
-          next
-        end
-      end
-
-      result_msg = @handlers.decorate(ToolCallContext.new(tc, response)) do |ctx|
-        failed = false
-        result = if cb = entry[:callback]
-                   begin
-                     cb.call(args_hash)
-                   rescue ex : ToolError
-                     failed = true
-                     ctx.error = ex
-                     "Error executing tool '#{ctx.tool_call.name}': #{ex.message}"
-                   rescue ex
-                     failed = true
-                     ctx.error = ex
-                     Log.error(exception: ex) { "Agent: tool '#{ctx.tool_call.name}' raised" }
-                     "Error executing tool '#{ctx.tool_call.name}': the tool failed"
-                   end
-                 else
-                   failed = true
-                   "Error executing tool '#{ctx.tool_call.name}': no callback registered"
-                 end
-
-        Message.new(
-          role: Role::Tool,
-          content: result,
-          tool_call_id: ctx.tool_call.id,
-          name: ctx.tool_call.name,
-          is_error: failed ? true : nil,
-        )
-      end
-
-      results << result_msg
+  private def execute_tool_call(tc : ToolCall, response : Response) : Message
+    if response.cancelled?
+      return skipped_tool_call(tc, response, :cancelled, "Error: cancelled before this tool ran")
+    elsif closed?
+      return skipped_tool_call(tc, response, :closed, "Error: the agent was closed before this tool ran")
     end
 
-    results
+    entry = @registered_tools.lock { |t| t[tc.name]? }
+    if entry.nil? || !entry[:enabled]
+      return skipped_tool_call(tc, response, :not_available, "Error: tool '#{tc.name}' is not available")
+    end
+
+    # Parse the JSON arguments string into a hash for the callback.
+    args_hash = begin
+      JSON.parse(tc.arguments).as_h? || {} of String => JSON::Any
+    rescue JSON::ParseException
+      return skipped_tool_call(tc, response, :invalid_arguments, "Error parsing arguments for tool '#{tc.name}': invalid JSON")
+    end
+
+    # Validate arguments against the tool's parameter schema.
+    if params_schema = entry[:tool].function.parameters
+      errors = validate_tool_args(tc.name, args_hash, params_schema)
+      unless errors.empty?
+        return skipped_tool_call(tc, response, :invalid_arguments, "Error validating arguments for tool '#{tc.name}': #{errors.join("; ")}")
+      end
+    end
+
+    @handlers.decorate(ToolCallContext.new(tc, response)) do |ctx|
+      run_tool(entry, ctx, args_hash)
+    end
+  end
+
+  private def skipped_tool_call(tc : ToolCall, response : Response, skip : ToolCallContext::Skip, text : String) : Message
+    @handlers.decorate(ToolCallContext.new(tc, response, skip)) do |ctx|
+      Message.tool_result(ctx.tool_call, text, is_error: true)
+    end
+  end
+
+  private def run_tool(entry, ctx : ToolCallContext, args_hash : Hash(String, JSON::Any)) : Message
+    tc = ctx.tool_call
+    cb = entry[:callback]
+    return Message.tool_result(tc, "Error executing tool '#{tc.name}': no callback registered", is_error: true) unless cb
+
+    begin
+      Message.tool_result(tc, cb.call(args_hash))
+    rescue ex
+      ctx.error = ex
+      Log.error(exception: ex) { "Agent: tool '#{tc.name}' raised" } unless ex.is_a?(ToolError)
+      Message.tool_result(tc, "Error executing tool '#{tc.name}': #{ex.message.presence || ex.class.name}", is_error: true)
+    end
   end
 
   # Validate tool call arguments against the tool's parameter JSON Schema.
@@ -875,69 +818,60 @@ class Agent
     end
   end
 
-  # POST the request and parse its stream. A failure is retried up to
-  # `Config#max_retries` times with backoff, honouring `Retry-After`, when it
-  # is transient and no output has streamed yet; once it has, nothing is
-  # retried. A failure after the provider accepted the request (HTTP 200)
-  # is a StreamError, whatever broke.
+  # Nothing is retried once output has streamed.
   private def post_with_retries(
     req : NamedTuple(path: String, headers: HTTP::Headers, body: String),
     response : Response,
     turn_usage : Usage,
   ) : {Message, Usage, String?}
-    first_byte_timeout, idle_timeout = apply_request_timeouts(req[:body].bytesize)
+    first_byte_timeout, idle_timeout = request_timeouts(req[:body].bytesize)
+    read_timeout = socket_read_timeout(req[:body].bytesize)
     attempt = 0
 
     loop do
-      client = @http_client
       partial_msg = nil
       accepted = false
       chunks_before = response.chunks_pushed
 
       begin
-        raise CancelledError.new if response.cancelled?
+        raise stop_error(response) if stopped?(response)
 
-        return client.post(req[:path], headers: req[:headers], body: req[:body]) do |http_resp|
+        result = connection(read_timeout, fresh: attempt > 0).post(req[:path], req[:headers], req[:body]) do |http_resp|
           raise api_error(http_resp) unless http_resp.status.ok?
           accepted = true
-          raise json_instead_of_stream(http_resp) if json_body?(http_resp)
 
           msg, usage, finish_reason = @provider.parse_stream(
             http_resp.body_io,
             response,
-            -> { response.cancelled? },
+            -> { stopped?(response) },
             first_byte_timeout: first_byte_timeout,
             idle_timeout: idle_timeout,
           )
 
-          # If the response was cancelled mid-stream, treat it as an error.
-          # Keep the partial assistant message so the caller can preserve it
-          # in history, and raise to abort the HTTP block.
-          if response.cancelled?
+          # The partial message is kept for history.
+          if stopped?(response)
             partial_msg = msg
-            raise CancelledError.new
+            raise stop_error(response)
           end
 
           {msg, usage, finish_reason}
         end
+        release_connection
+        return result
       rescue ex
         ex = stream_failure(ex) if accepted
-        # Retry only while this call has shown nothing; an earlier call of
-        # the tool loop may have.
+        # This call's chunks only: an earlier call of the tool loop may have streamed.
         output = response.chunks_pushed != chunks_before
-        delay = retry_delay(ex, attempt) unless output || response.cancelled?
+        delay = retry_delay(ex, attempt) unless output || stopped?(response)
         return handle_post_error(ex, response, partial_msg, first_byte_timeout, idle_timeout, turn_usage) unless delay
 
         attempt += 1
-        rebuild_http_client
-        wait_unless_cancelled(delay, response)
+        discard_connection
+        wait_unless_stopped(delay, response)
       end
     end
   end
 
-  # A failure once the request was accepted, as a StreamError: the socket
-  # dropping (plain or TLS) is transient, anything else (a malformed stream)
-  # is not. Agent errors, and timeouts, keep their own type.
   private def stream_failure(ex : Exception) : Exception
     case ex
     when Agent::Error, IO::TimeoutError
@@ -949,8 +883,6 @@ class Agent
     end
   end
 
-  # How long to wait before retrying after `ex`, or nil to give up. A
-  # `Retry-After` longer than `Config#retry_max_delay` is not waited out.
   private def retry_delay(ex : Exception, attempt : Int32) : Time::Span?
     return if attempt >= @config.max_retries
     return unless retryable?(ex)
@@ -962,10 +894,8 @@ class Agent
     backoff < @config.retry_max_delay ? backoff : @config.retry_max_delay
   end
 
-  # Connection errors are transient. Of timeouts, only connecting is: a
-  # provider slow to answer is not retried, since that doubles an already
-  # long wait. Of TLS errors, only a session the peer cut off: a bad
-  # certificate fails the same way again.
+  # A slow provider isn't retried (it doubles a long wait), nor a bad
+  # certificate; a TLS session the peer cut off is.
   private def retryable?(ex : Exception) : Bool
     case ex
     when ApiError, StreamError then ex.retryable?
@@ -976,15 +906,13 @@ class Agent
     end
   end
 
-  private def wait_unless_cancelled(delay : Time::Span, response : Response) : Nil
+  private def wait_unless_stopped(delay : Time::Span, response : Response) : Nil
     deadline = Time.instant + delay
-    while !response.cancelled? && (left = deadline - Time.instant) > Time::Span.zero
+    while !stopped?(response) && (left = deadline - Time.instant) > Time::Span.zero
       sleep(left < 50.milliseconds ? left : 50.milliseconds)
     end
   end
 
-  # An ApiError for a non-2xx response, with the start of its body, its
-  # headers, and the provider's error message when the body has one.
   private def api_error(http_resp : HTTP::Client::Response) : ApiError
     body = IO::Memory.new
     if io = http_resp.body_io?
@@ -1003,19 +931,6 @@ class Agent
     ApiError.new(http_resp.status_code, message, body: text.presence, headers: http_resp.headers)
   end
 
-  # Some gateways answer a streaming request with a 200 and a JSON error
-  # body instead of an event stream.
-  private def json_body?(http_resp : HTTP::Client::Response) : Bool
-    http_resp.headers["Content-Type"]?.try(&.downcase.starts_with?("application/json")) || false
-  end
-
-  private def json_instead_of_stream(http_resp : HTTP::Client::Response) : StreamError
-    text = String.build { |io| http_resp.body_io?.try { |b| IO.copy(b, io, ApiError::BODY_LIMIT) } }
-    detail = provider_error_message(text) || "no event stream"
-    StreamError.new("provider replied with JSON instead of a stream: #{detail}")
-  end
-
-  # `error.message` from an OpenAI-style JSON error body.
   private def provider_error_message(text : String) : String?
     error = JSON.parse(text).as_h?.try(&.["error"]?) || return
     error.as_s? || error.as_h?.try(&.["message"]?).try(&.as_s?)
@@ -1027,8 +942,7 @@ class Agent
   # exception type, decorates it through the handler chain, calls
   # `response.finish_with_error`, and returns the canonical error tuple to the
   # caller (preserving any partial assistant message captured before the
-  # failure). Active connections are rebuilt after cancellation / timeout /
-  # mid-line read failures because the socket may be in an unknown state.
+  # failure).
   private def handle_post_error(
     ex : Exception,
     response : Response,
@@ -1037,19 +951,17 @@ class Agent
     idle_timeout : Time::Span,
     turn_usage : Usage,
   ) : {Message, Usage, String?}
-    # Every failure can leave an unread body (an API error's JSON, a
-    # half-read stream) on the kept-alive connection, which the next request
-    # would read as its response ("Unsupported HTTP version: {...").
-    rebuild_http_client
+    # An unread body would be read as the next reply ("Unsupported HTTP version").
+    discard_connection
 
-    # A failure racing a cancel is the cancel; nothing streamed is kept.
-    if response.cancelled? && !ex.is_a?(CancelledError)
-      ex = CancelledError.new
+    # A forced close makes the read fail; report it as the close.
+    if stopped?(response) && !ex.is_a?(CancelledError | ClosedError)
+      ex = stop_error(response)
       partial_msg ||= Message.new(role: Role::Assistant)
     end
 
     case ex
-    when CancelledError, IdleTimeoutError
+    when CancelledError, ClosedError, IdleTimeoutError
       err = @handlers.decorate(ErrorContext.new(ex)) { |c| c.error.as(Agent::Error) }
       response.finish_with_error(err, turn_usage)
       error_tuple(err, partial_msg)
@@ -1065,7 +977,6 @@ class Agent
       response.finish_with_error(err, turn_usage)
       error_tuple(err, partial_msg)
     when Agent::Error
-      # ApiError, StreamError, or one a handler raised: passed through.
       err = @handlers.decorate(ErrorContext.new(ex)) { |c| c.error.as(Agent::Error) }
       response.finish_with_error(err, turn_usage)
       error_tuple(err)
@@ -1078,35 +989,14 @@ class Agent
     end
   end
 
-  # Compute the per-request SSE read timeouts from `Agent::Config` and apply
-  # them to the persistent HTTP client. Returns the {first_byte, idle} timeouts
-  # to thread through to the provider's `#parse_stream`.
-  #
-  # `prompt_bytes` is the size of the wire-format request body; the first-byte
-  # budget scales with prompt size per AGENTS.md. When dynamic first-byte is
-  # disabled (`compute_first_byte_timeout? == false`), `first_byte` is nil and
-  # both reads fall back to `idle_byte_timeout`.
-  #
-  # The HTTP client's `read_timeout` is set to `Config#effective_read_timeout`
-  # (the smaller of first_byte_timeout and idle_byte_timeout on a real
-  # connection), because HTTP::Client only honours `read_timeout` at
-  # socket-open time — there's no portable way to mutate the per-read timeout
-  # mid-stream on `http_resp.body_io`. The provider's `parse_stream` re-applies
-  # per-read timeouts on the body_io when it supports `read_timeout=` (a no-op
-  # for HTTP::ChunkedContent) so the first-byte-generous-then-idle-tight
-  # switch is honored on IOs that surface the setter.
-  #
-  # Also: rebuild the client when the desired value changes so the new value
-  # sticks on a fresh socket (pooled connections don't pick up a new
-  # `client.read_timeout` after open).
-  private def apply_request_timeouts(prompt_bytes : Int) : {Time::Span?, Time::Span}
-    first_byte_timeout = @config.compute_first_byte_timeout(prompt_bytes)
-    idle_timeout = @config.idle_byte_timeout
-    desired_rt = @config.effective_read_timeout(prompt_bytes)
-    if desired_rt && desired_rt != @applied_read_timeout
-      apply_client_read_timeout(desired_rt)
-    end
-    {first_byte_timeout, idle_timeout}
+  private def request_timeouts(prompt_bytes : Int) : {Time::Span?, Time::Span}
+    {@config.compute_first_byte_timeout(prompt_bytes), @config.idle_byte_timeout}
+  end
+
+  # Set on the socket for the whole call: a chunked body IO has no setter.
+  private def socket_read_timeout(prompt_bytes : Int) : Time::Span?
+    positive = ->(t : Time::Span?) { t if t && t > Time::Span.zero }
+    positive.call(@config.effective_read_timeout(prompt_bytes)) || positive.call(@config.read_timeout)
   end
 
   # Build the canonical error return tuple for #http_post_stream: an assistant
@@ -1119,54 +1009,48 @@ class Agent
     {msg, Usage.new, nil}
   end
 
-  private def build_http_client : HTTP::Client
-    uri = @provider.base_uri
-    client = HTTP::Client.new(uri)
+  # Providers and proxies drop idle connections after a minute or so.
+  private IDLE_TIMEOUT = 45.seconds
 
-    # The legacy read_timeout from config (defaults to nil). When callers do
-    # not set it explicitly, it remains nil and the dynamic per-read SSE
-    # timeouts (set in #http_post_stream via #apply_client_read_timeout) take
-    # over. If both are set, apply_client_read_timeout overrides this on the
-    # first request whose dynamic timeout differs.
-    if (rt = @config.read_timeout) && rt > Time::Span.zero
-      client.read_timeout = rt
-      @applied_read_timeout = rt
+  # A retry opens a new one: the kept one may be as dead as the one that failed.
+  private def connection(read_timeout : Time::Span?, fresh : Bool = false) : Connection
+    discard_connection
+    kept, @idle = @idle, nil
+    if kept
+      conn, since = kept
+      if !fresh && Time.instant - since <= IDLE_TIMEOUT && conn.usable?
+        conn.read_timeout = read_timeout
+        return in_flight(conn)
+      end
+      conn.close
+    end
+    connect_timeout = @config.connect_timeout.try { |t| t if t > Time::Span.zero }
+    in_flight(Connection.open(@provider.base_uri, tls, read_timeout, connect_timeout))
+  end
+
+  # A close while connecting found no socket to shut down: don't send.
+  private def in_flight(conn : Connection) : Connection
+    closed = @state_mutex.synchronize { @closed.tap { @connection = conn unless @closed } }
+    return conn unless closed
+    conn.close
+    raise ClosedError.new
+  end
+
+  private def release_connection : Nil
+    conn = @state_mutex.synchronize { @connection.tap { @connection = nil } } || return
+    if conn.closed?
+      conn.close
     else
-      @applied_read_timeout = nil
-    end
-    if (ct = @config.connect_timeout) && ct > Time::Span.zero
-      client.connect_timeout = ct
-    end
-
-    client
-  end
-
-  # Apply a per-read timeout to the persistent HTTP client. Because the
-  # underlying socket only honours `read_timeout` at open time, a value change
-  # requires rebuilding the client so the next POST opens a fresh socket with
-  # the new budget. The parser (StreamParser.parse) additionally re-applies
-  # `read_timeout=` to the body_io per successful read on IOs that support it
-  # (true sockets); this handles the first-byte → idle timeout switch.
-  private def apply_client_read_timeout(timeout : Time::Span) : Nil
-    return unless timeout > Time::Span.zero
-    @http_client.read_timeout = timeout
-    # If the timeout differs from what was applied at socket open, rebuild so
-    # the new value sticks on a fresh connection.
-    if timeout != @applied_read_timeout
-      rebuild_http_client
-      @http_client.read_timeout = timeout
-      @applied_read_timeout = timeout
+      @idle = {conn, Time.instant}
     end
   end
 
-  # Replace the persistent HTTP client with a fresh one.
-  # Used after a cancelled stream leaves the previous connection with an
-  # unconsumed response body, which would corrupt the next request.
-  private def rebuild_http_client : Nil
-    @http_client.close
-  rescue IO::Error
-    # ignore close errors on a possibly-broken socket
-  ensure
-    @http_client = build_http_client
+  private def discard_connection : Nil
+    @state_mutex.synchronize { @connection.tap { @connection = nil } }.try(&.close)
+  end
+
+  # Built once: it loads the system's certificates.
+  private def tls : OpenSSL::SSL::Context::Client
+    @tls ||= OpenSSL::SSL::Context::Client.new
   end
 end

@@ -22,6 +22,7 @@ src/
     response.cr          # Agent::Response — async handle with stream/join/finished
     tool.cr              # Agent::Tool / FunctionDef (extracted from agent.cr)
     agent.cr             # Agent — fiber loop, history, tool resolution (no HTTP/SSE code)
+    connection.cr        # Agent::Connection — provider connection; the agent owns its socket
     provider.cr          # requires provider/ modules
     provider/
       base.cr            # Agent::Provider::Base — abstract interface
@@ -363,9 +364,11 @@ flowchart TD
 ### Error handling in the loop
 
 - A call to an unregistered or disabled tool gets an error result and the
-  loop continues. If a call names a per-request tool (`ask(tools:)`) that is
-  not an enabled registered one, nothing runs and the whole message goes
-  back to the caller (manual dispatch).
+  loop continues. Calls to per-request tools (`ask(tools:)`) are handed
+  back to the caller after the loop runs the rest; history keeps the whole
+  message.
+- Error results for calls that won't run go through the handler chain
+  with `ToolCallContext#skipped` set.
 - At the start of each turn, any tool call left without a result (the
   caller skipped the follow-up, or a turn failed midway) gets an error
   result, so history is always a valid request.
@@ -380,18 +383,28 @@ flowchart TD
 - Any other exception escaping the loop (a handler, the provider) finishes
   the response with it instead of killing the fiber. A `Handler` can
   therefore raise an `Agent::Error` to stop a turn.
-- Every failure rebuilds the HTTP client, since an unread body on the
-  kept-alive connection would corrupt the next request.
+- Every failure closes the call's connection, since an unread body on it
+  would corrupt the next request.
 - A consumer that leaves `#stream` early stops the stream instead of
   blocking the fiber.
-- `Response#cancel` is checked between SSE lines, so a request still
-  waiting on the provider (headers, first byte) is cancelled only when a
-  byte arrives or the read times out. Closing the socket from the caller's
-  fiber would wake it, but on TLS that re-enters OpenSSL mid-read.
-- Only an `Agent::ToolError`'s message reaches the model; other exceptions
-  from tool callbacks are logged and reported as "the tool failed". Either
-  way the exception is on `ToolCallContext#error` for handlers, which can
-  replace the result the model sees.
+- Cancel and close are one check (`stopped?`): between SSE lines, before
+  each attempt, backoff wait and tool call. A request waiting for its first
+  byte stops only when a byte arrives or the read times out, unless
+  `close(force: true)` shuts down the TCP socket. Never close the socket or
+  TLS session from the caller's fiber: that re-enters OpenSSL mid-read.
+- A tool's exception message reaches the model; handlers can replace it
+  via `ToolCallContext#error`.
+- A JSON error body is detected by the parser from the body, never from
+  `Content-Type`.
+
+### Connections
+
+The agent opens its own socket (`Agent::Connection`) so it can set each
+call's read timeout on an open connection and `close(force:)` can reach it.
+Calls go through `connection` / `release_connection` / `discard_connection`:
+one kept connection, reused if a 1 ms peek times out and it's under 45 s
+idle, closed on any failure. A retry always opens a new one. A shared pool
+would sit behind these three methods.
 
 ### Tool argument validation
 
