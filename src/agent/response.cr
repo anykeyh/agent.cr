@@ -9,11 +9,17 @@ class Agent
   #   - `chunk_channel` (size 256): legitimate stream queue with backpressure.
   #   - `message_channel` (size 1) and `usage_channel` (size 1): legitimate
   #     one-shot futures for the final message and usage metadata.
-  #   - Shared flags (@done, @cancelled, @streaming, @finish_reason, @error)
+  #   - Shared flags (@done, @cancelled, @stream_state, @finish_reason, @error)
   #     are protected by a Mutex. The old `cancel_channel` (unconsumed) has
   #     been removed in favor of a mutex-protected bool.
   class Response
     CHUNK_BUFFER = 256
+
+    private enum StreamState
+      Waiting
+      Streaming
+      Left
+    end
 
     # Tags a streamed chunk with its origin.
     enum ChunkKind
@@ -75,7 +81,11 @@ class Agent
     @mutex : Sync::Mutex
     @done = false
     @cancelled = false
-    @streaming = false
+    # Waiting: chunks queue in @backlog for a late #stream. Left: the consumer
+    # went away or read #message, so chunks are dropped.
+    @stream_state = StreamState::Waiting
+    @backlog = [] of {ChunkKind, String::Builder}
+    @chunks_pushed = 0_i64
     @finish_reason : String?
     @error : Agent::Error?
     @chunk_handler : (Chunk -> Chunk)?
@@ -133,8 +143,36 @@ class Agent
       synchronize { !@error.nil? }
     end
 
+    def output_started? : Bool
+      chunks_pushed > 0
+    end
+
+    # Failed after output streamed: what the caller showed is incomplete.
+    def partial? : Bool
+      synchronize { !@error.nil? && @chunks_pushed > 0 }
+    end
+
+    # Internal: across every model call of the turn.
+    def chunks_pushed : Int64
+      synchronize { @chunks_pushed }
+    end
+
     # Return the fully assembled message (blocks until ready).
+    #
+    # Drops chunks queued for #stream (bounds memory); #join doesn't, so
+    # #join then #stream still replays.
     def message : Message
+      receive_message
+    ensure
+      synchronize do
+        if @stream_state.waiting?
+          @stream_state = StreamState::Left
+          @backlog = [] of {ChunkKind, String::Builder}
+        end
+      end
+    end
+
+    private def receive_message : Message
       @message ||= begin
         msg = @message_channel.receive
         synchronize { @message = msg }
@@ -157,39 +195,66 @@ class Agent
 
     # Wait for the response to complete (both message and usage).
     def join : Nil
-      message
+      receive_message
       metadata
     end
 
     # Yields each chunk as it arrives from the API.
     # Use `chunk.text` for the string and `chunk.kind` for its origin.
     def stream(& : Chunk -> _) : Nil
-      synchronize { @streaming = true }
+      backlog = synchronize do
+        @stream_state = StreamState::Streaming
+        @backlog.tap { @backlog = [] of {ChunkKind, String::Builder} }
+      end
+      backlog.each { |kind, text| yield Chunk.new(text.to_s, kind) }
       loop do
         chunk = @chunk_channel.receive
         yield chunk
       end
     rescue Channel::ClosedError
       # streaming finished
+    ensure
+      stop_streaming
+    end
+
+    # Otherwise a consumer that leaves early blocks the agent fiber on a full channel.
+    private def stop_streaming : Nil
+      synchronize { @stream_state = StreamState::Left }
+      loop do
+        select
+        when chunk = @chunk_channel.receive?
+          break if chunk.nil?
+        else
+          break
+        end
+      end
+    end
+
+    # A tool call name stays its own chunk: two calls' names must not join.
+    private def queue(chunk : Chunk) : Nil
+      last = @backlog.last?
+      if last && last[0] == chunk.kind && !chunk.kind.tool_call_name?
+        last[1] << chunk.text
+      else
+        @backlog << {chunk.kind, String::Builder.new.tap(&.<<(chunk.text))}
+      end
     end
 
     # Internal: push a chunk (safe to call from any fiber).
-    # Uses a buffered channel with capacity 256.
-    #
-    # When nobody is consuming via #stream, chunks are discarded entirely
-    # — the final message is assembled from SSE deltas regardless, so
-    # dropping character-level chunks does not affect correctness.
-    # This prevents deadlocks when the model emits long tool-call
-    # argument strings and the caller uses #message directly.
-    #
-    # When #stream is active, blocks until the consumer reads.
     def push_chunk(chunk : Chunk) : Nil
-      return unless synchronize { @streaming }
-
       if handler = @chunk_handler
         chunk = handler.call(chunk)
       end
-      @chunk_channel.send(chunk)
+
+      queued = synchronize do
+        @chunks_pushed += 1
+        case @stream_state
+        in .waiting?   then queue(chunk); true
+        in .left?      then true
+        in .streaming? then false
+        end
+      end
+      @chunk_channel.send(chunk) unless queued
     rescue Channel::ClosedError
       # already finished
     end
@@ -214,7 +279,7 @@ class Agent
     # Internal: signal that the response failed with an error.
     # Stores the error and sends an error message through the normal channels
     # so consumers can still call #message.
-    def finish_with_error(err : Agent::Error) : Nil
+    def finish_with_error(err : Agent::Error, usage : Usage = Usage.new) : Nil
       error_msg = Message.new(role: Role::Assistant, content: "Agent error: #{err.message}")
 
       synchronize do
@@ -222,10 +287,10 @@ class Agent
         @done = true
         @error = err
         @message = error_msg
-        @metadata = Usage.new
+        @metadata = usage
       end
       @message_channel.send(error_msg)
-      @usage_channel.send(Usage.new)
+      @usage_channel.send(usage)
     ensure
       @chunk_handler = nil
       @chunk_channel.close

@@ -22,6 +22,7 @@ src/
     response.cr          # Agent::Response — async handle with stream/join/finished
     tool.cr              # Agent::Tool / FunctionDef (extracted from agent.cr)
     agent.cr             # Agent — fiber loop, history, tool resolution (no HTTP/SSE code)
+    connection.cr        # Agent::Connection — provider connection; the agent owns its socket
     provider.cr          # requires provider/ modules
     provider/
       base.cr            # Agent::Provider::Base — abstract interface
@@ -189,7 +190,7 @@ transfers control to the agent fiber. No explicit `Fiber.yield` is needed.
 *before* closing `chunk_channel`. Additionally:
 - `finish` captures the `finish_reason` from the API ("stop", "length",
   "tool_calls", etc.) exposed as `Response#finish_reason`.
-- `finish_with_error` (response.cr L158-168) stores an `Agent::Error` and
+- `finish_with_error` stores an `Agent::Error` and
   sends a synthetic error message so `#message` always unblocks.
 
 This ordering matters:
@@ -219,7 +220,7 @@ failure), the error is caught in `http_post_stream`'s own rescue block, which
 calls `response.finish_with_error` with an `Agent::Error`. This ensures
 `#message` and `#join` always unblock. A `CancelledError` is raised when
 the caller calls `#cancel` on the response — the HTTP fiber checks the
-cancel channel after each SSE line and aborts cleanly, calling
+cancel flag before each SSE line and aborts cleanly, calling
 `finish_with_error(CancelledError.new)`.
 
 ## Development workflow
@@ -362,10 +363,48 @@ flowchart TD
 
 ### Error handling in the loop
 
-- If any tool call has no registered handler, the loop breaks and returns
-  the tool-call message to the caller — same as manual dispatch.
-- If `http_post_stream` raises, the error message is returned and the loop
-  exits (no retry).
+- A call to an unregistered or disabled tool gets an error result and the
+  loop continues. Calls to per-request tools (`ask(tools:)`) are handed
+  back to the caller after the loop runs the rest; history keeps the whole
+  message.
+- Error results for calls that won't run go through the handler chain
+  with `ToolCallContext#skipped` set.
+- At the start of each turn, any tool call left without a result (the
+  caller skipped the follow-up, or a turn failed midway) gets an error
+  result, so history is always a valid request.
+- If `http_post_stream` fails, the response finishes with the error and the
+  turn's usage so far, and the loop exits. A transient failure (connection
+  error, 408/409/429/5xx, a stream error event with such a code, a cut-off
+  stream) is first retried up to `max_retries` times with backoff and
+  `Retry-After`, but only while that model call has pushed no chunk; after
+  that, `Response#partial?` tells the caller the shown text is incomplete.
+  Anything that fails after the 200 is a `StreamError`. A failed first call
+  rolls the turn back; a later failure keeps it, since tools have run.
+- Any other exception escaping the loop (a handler, the provider) finishes
+  the response with it instead of killing the fiber. A `Handler` can
+  therefore raise an `Agent::Error` to stop a turn.
+- Every failure closes the call's connection, since an unread body on it
+  would corrupt the next request.
+- A consumer that leaves `#stream` early stops the stream instead of
+  blocking the fiber.
+- Cancel and close are one check (`stopped?`): between SSE lines, before
+  each attempt, backoff wait and tool call. A request waiting for its first
+  byte stops only when a byte arrives or the read times out, unless
+  `close(force: true)` shuts down the TCP socket. Never close the socket or
+  TLS session from the caller's fiber: that re-enters OpenSSL mid-read.
+- A tool's exception message reaches the model; handlers can replace it
+  via `ToolCallContext#error`.
+- A JSON error body is detected by the parser from the body, never from
+  `Content-Type`.
+
+### Connections
+
+The agent opens its own socket (`Agent::Connection`) so it can set each
+call's read timeout on an open connection and `close(force:)` can reach it.
+Calls go through `connection` / `release_connection` / `discard_connection`:
+one kept connection, reused if a 1 ms peek times out and it's under 45 s
+idle, closed on any failure. A retry always opens a new one. A shared pool
+would sit behind these three methods.
 
 ### Tool argument validation
 

@@ -70,6 +70,8 @@ puts resp.message.content
 puts "Used #{resp.metadata.total_tokens} tokens"
 ```
 
+Chunks that arrive before `#stream` wait for it, so `resp.join` then `resp.stream` replays the reply. After `#message`, `#stream` yields nothing.
+
 ### Chunk kinds
 
 Each chunk is tagged with its origin via `chunk.kind`:
@@ -112,7 +114,7 @@ agent.reset
 
 ### History trimming
 
-Set `max_history` to limit the number of conversation turns kept in memory. The agent trims complete turn units (never orphaning tool messages).
+Set `max_history` to limit the number of conversation turns kept in memory. A turn is a user message and everything up to the next one (the assistant's reply, and with tools, its tool calls and their results); the oldest turns are dropped whole, so the kept history always starts at a user message and no tool result is ever orphaned.
 
 ```crystal
 config = Agent::Config.new(
@@ -200,6 +202,71 @@ puts resp.message.content # => "The weather in Paris is sunny."
 
 You can `register_tool` multiple times. All registered tools are merged into every request automatically. If a per-request tool has the same name as a registered tool, the registered callback wins.
 
+When the model calls a tool that isn't registered or is disabled, the agent answers that call with an error result and the model carries on. When a message also calls a tool passed with `ask(tools:)`, the agent runs the registered ones and hands back only your calls in `resp.message.tool_calls`; answer them with `agent.ask(results)`.
+
+A callback that raises gives the model an error result with the exception's message. Raise `Agent::ToolError` for expected failures; other exceptions are also logged:
+
+```crystal
+agent.register_tool("get_weather", ...) do |args|
+  city = args["city"].as_s
+  raise Agent::ToolError.new("Unknown city '#{city}'") unless known?(city)
+  fetch_weather(city)
+end
+```
+
+A `Handler` sees the exception on `ToolCallContext#error` after the callback runs. Use it to record why a tool failed, or carry your own fields on a `ToolError` subclass and return a different result for the model:
+
+```crystal
+class QuotaError < Agent::ToolError
+  getter tenant : String
+
+  def initialize(message, @tenant)
+    super(message)
+  end
+end
+
+class ToolFailures < Agent::Handler
+  def handle(ctx : Agent::ToolCallContext, next_proc) : Agent::Message
+    result = next_proc.call(ctx)
+    case err = ctx.error
+    when QuotaError
+      Metrics.tool_quota_hit(err.tenant)
+      Agent::Message.tool_result(ctx.tool_call, "Quota reached; tell the user.", is_error: true)
+    when Exception
+      Sentry.capture(err) # anything that isn't a ToolError
+      result
+    else
+      result
+    end
+  end
+end
+```
+
+To keep library internals (hosts, paths) away from the model, replace the result of anything that isn't a `ToolError`:
+
+```crystal
+class HideToolExceptions < Agent::Handler
+  def handle(ctx : Agent::ToolCallContext, next_proc) : Agent::Message
+    result = next_proc.call(ctx)
+    err = ctx.error
+    return result if err.nil? || err.is_a?(Agent::ToolError)
+    Agent::Message.tool_result(ctx.tool_call, "Error executing tool '#{ctx.tool_call.name}': the tool failed", is_error: true)
+  end
+end
+
+agent.use(HideToolExceptions.new)
+```
+
+Calls that won't run (cancelled, closed, unknown tool, invalid arguments) also pass through `ToolCallContext` handlers, with `ctx.skipped` saying why. A handler that acts before `next_proc`, such as an approval prompt, should pass them through:
+
+```crystal
+def handle(ctx : Agent::ToolCallContext, next_proc) : Agent::Message
+  return next_proc.call(ctx) if ctx.skipped
+  raise Agent::ToolError.new("not approved") unless approve?(ctx.tool_call)
+  next_proc.call(ctx)
+end
+```
+
 ### Tool activation control
 
 You can register a tool as initially **disabled** — the definition is stored but not sent to the model until you `enable_tool`:
@@ -261,6 +328,7 @@ while msg.has_tool_calls?
     when "get_weather"
       result = fetch_weather(args["city"].to_s)
       Agent::Message.tool_result(tc, result)
+      # or, when the tool failed: tool_result(tc, "...", is_error: true)
     else
       Agent::Message.tool_result(tc, "Unknown tool: #{tc.name}")
     end
@@ -423,7 +491,7 @@ agent = Agent.new(config, provider: MyProvider.new(...))
 |---|---|
 | `.stream { \|chunk\| }` | Yield each delta as it arrives from the API |
 | `.message` | Block until the final `Message` is ready, then return it |
-| `.metadata` | Block until `Usage` (token counts) is ready, then return it. With `auto_execute_tools`, the counts of every tool-loop iteration are summed, so this is the whole turn's usage |
+| `.metadata` | Block until `Usage` (token counts) is ready, then return it. With `auto_execute_tools`, the counts of every tool-loop iteration are summed, so this is the whole turn's usage. `cached_tokens` and `cache_creation_tokens` say how much of the prompt the provider's cache served or stored, when it reports that |
 | `.join` | Block until both message and metadata are ready |
 | `.finished?` | Poll whether the response is complete |
 | `.error?` | Whether the response represents a failed request |
@@ -443,6 +511,8 @@ msg.tool_calls     # Array(ToolCall)? — function calls from the model
 msg.tool_call_id   # String? — id for tool result messages
 msg.content_parts  # Array(ContentPart)? — multimodal parts (text + images)
 msg.has_tool_calls? # Bool — convenience check
+msg.is_error       # Bool? — on a tool result: the tool failed (set by the loop for its own errors)
+msg.provider_data  # JSON::Any? — opaque data a custom provider keeps to replay the message
 ```
 
 ---
@@ -464,6 +534,7 @@ Agent::Config.new(
   extra_headers:      Hash(String, String)?, # optional extra HTTP headers
   max_tool_iterations: Int32?,             # default: 100 — safety limit for tool loops
   prompt_cache_key:   String?,             # optional explicit prompt cache key
+  include_usage:      Bool,                # default: true — ask for token counts on streamed completions
   *,
   # Per-read SSE timeouts (fail-fast on hung connections):
   first_byte_timeout_min:          Time::Span | Int32 = 60,  # TTFT floor (seconds or span)
@@ -472,6 +543,10 @@ Agent::Config.new(
   first_byte_timeout_ms_per_token:  Int32 = 3,                # ms added per estimated input token (~4 chars/token)
   idle_byte_timeout:                Time::Span | Int32 = 60,  # gap allowed between any two consecutive SSE lines
   compute_first_byte_timeout:       Bool = true,              # false → dynamic first-byte disabled, both phases use idle_byte_timeout
+  # Retries of a model call that fails transiently before streaming any output:
+  max_retries:                      Int32 = 2,                # 0 turns retrying off
+  retry_base_delay:                 Time::Span | Int32 = 1,   # first backoff; doubles per retry, with jitter
+  retry_max_delay:                  Time::Span | Int32 = 30,  # longest wait; a longer Retry-After isn't retried
 )
 ```
 
@@ -517,20 +592,29 @@ resp.join
 if resp.error?
   puts "Request failed: #{resp.error.message}"
   puts resp.error.class  # Agent::ConnectionError, Agent::ApiError, etc.
+  puts "(the text shown above is incomplete)" if resp.partial?
 else
   puts resp.message.content
 end
 ```
 
+Where a failure lands decides its type and whether it is retried:
+
+- Before the provider answers: `ConnectionError`, or `ApiError` for a non-2xx status.
+- After a 200: `StreamError` (or `IdleTimeoutError` for a stall).
+- A transient failure is retried (`max_retries`) only while the call has streamed nothing. After that, `resp.partial?` is true and the caller decides whether to ask again.
+
 Error types:
 
 | Error | When |
 |---|---|
-| `Agent::ApiError` | API returned a non-2xx status code (includes `.status_code`) |
-| `Agent::ConnectionError` | Network / connection failure |
+| `Agent::ApiError` | API returned a non-2xx status code, after any retries. Has `.status_code`, `.body` (start of the response body), `.headers`, `.request_id` and `.retry_after`; `.message` includes the provider's error message |
+| `Agent::StreamError` | The provider accepted the request (HTTP 200) but the stream failed: an error event (`.code` holds its code), a dropped connection, a stream that ended before the model finished, or one that couldn't be read. `.cause` holds the original exception |
+| `Agent::ConnectionError` | Network / connection failure before the provider answered |
 | `Agent::CancelledError` | Caller called `.cancel` on the response |
 | `Agent::IdleTimeoutError` | Provider stream stuck — no bytes within the first-byte or idle per-read timeout (`phase = :first_byte` or `:idle`, `timeout = Time::Span`) |
 | `Agent::ToolLoopError` | Tool auto-resolve exceeded `max_tool_iterations` |
+| `Agent::ToolError` | Raised by a tool callback: its message is shown to the model (not a response error) |
 | `Agent::SessionLoadError` | Loading a saved session failed due to corrupt or missing fields |
 | `Agent::ClosedError` | An operation was attempted on a closed agent |
 
@@ -558,16 +642,18 @@ config = Agent::Config.new(
 
 If a provider stream stalls past these budgets the agent raises
 `Agent::IdleTimeoutError` (with `.phase = :first_byte` or `:idle`) and the
-HTTP connection is rebuilt to avoid reusing a socket in an unknown state.
+HTTP connection is closed rather than reused.
 Cancellation wins over timeout when both fire (see `process_request_loop`).
 
 ### Cleanup
 
-Close the agent when done to shut down the background fiber and release the HTTP connection pool. **Important:** Dropping the reference without calling `#close` leaks the background fiber — it will block indefinitely waiting for requests on its channel.
+Close the agent when done to shut down the background fiber and release its HTTP connection. **Important:** Dropping the reference without calling `#close` leaks the background fiber — it will block indefinitely waiting for requests on its channel.
 
 ```crystal
 agent.close
 ```
+
+A request in flight stops at the next line of its stream and ends with `Agent::ClosedError`. One still waiting for its first byte waits until a byte arrives or the read times out; `agent.close(force: true)` stops it at once. A running tool callback is not interrupted.
 
 ### Prompt caching
 
