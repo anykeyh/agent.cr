@@ -87,6 +87,14 @@ describe Agent::Provider::OpenAI::StreamParser do
     ])
   end
 
+  it "reads an error event's type when it has no code" do
+    error = expect_raises(Agent::StreamError) do
+      parse_lines([%(data: {"error":{"type":"overloaded_error","message":"Overloaded"}})])
+    end
+    error.code.should eq("overloaded_error")
+    error.retryable?.should be_true
+  end
+
   it "reads delta.reasoning_content (DeepSeek native)" do
     chunks, reasoning = parse_lines([
       %(data: {"choices":[{"index":0,"delta":{"reasoning_content":"Hello "}}]}),
@@ -493,6 +501,22 @@ describe Agent::Provider::OpenAI::StreamParser do
   end
 end
 
+describe Agent::Provider::OpenAI::StreamParser do
+  it "reads cached_tokens from prompt_tokens_details" do
+    response = Agent::Response.new
+    lines = [
+      %(data: {"choices":[{"delta":{"content":"ok"},"index":0,"finish_reason":"stop"}]}),
+      %(data: {"choices":[],"usage":{"prompt_tokens":120,"completion_tokens":3,"total_tokens":123,"prompt_tokens_details":{"cached_tokens":100}}}),
+      "data: [DONE]",
+    ]
+    io = IO::Memory.new(lines.join('\n'))
+    _msg, usage, _finish = Agent::Provider::OpenAI::StreamParser.parse(io, response, -> { false })
+    usage.prompt_tokens.should eq(120)
+    usage.cached_tokens.should eq(100)
+    usage.cache_creation_tokens.should be_nil
+  end
+end
+
 describe Agent::Provider::OpenAI::RequestBody do
   it "asks for usage on the stream unless told not to" do
     messages = [Agent::Message.user("hi")]
@@ -501,5 +525,12 @@ describe Agent::Provider::OpenAI::RequestBody do
 
     body = Agent::Provider::OpenAI::RequestBody.build(messages, nil, "m", nil, nil, nil, include_usage: false)
     body.has_key?("stream_options").should be_false
+  end
+
+  it "takes include_usage from the config" do
+    config = Agent::Config.new(api_key: "k", include_usage: false)
+    provider = Agent::Provider::OpenAI.new(config, "cache")
+    request = provider.build_request([Agent::Message.user("hi")], nil)
+    JSON.parse(request[:body]).as_h.has_key?("stream_options").should be_false
   end
 end
